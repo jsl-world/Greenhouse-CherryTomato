@@ -90,6 +90,38 @@ Neo4j 不可用时仍返回 200，但 `neo4j_connected` 为 `false`。
 
 `environment` 长度必须等于 `days`；目标区间最小值必须不大于最大值，否则返回 422。
 
+## 功能一：基线对比
+
+`POST /decision/compare`
+
+请求体与 `/decision/plan` 相同。响应包含：
+
+- `baseline_name`：`threshold_irrigation_rule`
+- `selection_strategy`：`baseline_constrained` 或 `weighted_fallback`
+- `optimized`：对比场景下选中的优化方案
+- `baseline_plan` / `baseline_metrics`
+- `optimized_metrics`
+- `improvement`：相对基线的偏差、成本、灌水量下降百分比（`null` 表示基线为 0）
+
+阈值的基线规则：土壤水分低于目标下限时补到目标上限；EC 低于目标下限时施肥。对比时从帕累托前沿中选择“状态偏差不高于基线”的最小成本解；若没有满足条件的解，则回退到归一化加权选择。
+
+## 功能一：参数标定
+
+`POST /decision/calibrate`
+
+请求包含：
+
+- `scenario`：与 `/decision/plan` 相同的场景
+- `irrigation_mm`：标定数据中的每日灌水量
+- `fertilizer_ec`：每日施肥 EC
+- `observations`：每日土壤水分/EC 观测
+- `initial_parameters`：初始 `kc_scale`、`root_depth_m`
+- `parameter_bounds`：参数上下界
+
+响应包含标定后的 `kc_scale`、`root_depth_m`、土壤水分 RMSE、EC RMSE 和优化器状态。
+
+当前使用合成数据演示，脚本见 `backend/scripts/calibrate_demo.py`。
+
 ## 预留契约
 
 `contracts/observation.py` 与 `contracts/scheduling.py` 已定义功能二/三的数据结构，但对应路由尚未开放，待后续实现。

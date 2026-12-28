@@ -55,6 +55,8 @@ def test_decision_plan(client):
     assert sum(1 for point in body["pareto_front"] if point["selected"]) == 1
     assert "deviation" in body["selected_objectives"]
     assert "cost" in body["selected_objectives"]
+    assert "metrics" in body
+    assert body["metrics"]["total_irrigation_mm"] >= 0
     assert body["assumptions"]
 
 
@@ -71,3 +73,22 @@ def test_decision_rejects_invalid_target_range(client):
     payload["target"]["soil_moisture_max"] = 0.3
     response = client.post("/api/v1/decision/plan", json=payload)
     assert response.status_code == 422
+
+
+def test_decision_compare(client):
+    response = client.post("/api/v1/decision/compare", json=_payload())
+    assert response.status_code == 200
+    body = response.json()
+    assert body["baseline_name"] == "threshold_irrigation_rule"
+    assert body["selection_strategy"] == "baseline_constrained"
+    assert len(body["baseline_plan"]) == 3
+    assert len(body["optimized"]["selected_plan"]) == 3
+    assert body["baseline_metrics"]["target_violation_days"] >= 0
+    assert body["optimized_metrics"]["target_violation_days"] >= 0
+    assert (
+        body["optimized_metrics"]["deviation"]
+        <= body["baseline_metrics"]["deviation"] + 1e-9
+    )
+    assert body["optimized_metrics"]["cost"] <= body["baseline_metrics"]["cost"] + 1e-9
+    assert "deviation_reduction_pct" in body["improvement"]
+    assert "cost_reduction_pct" in body["improvement"]

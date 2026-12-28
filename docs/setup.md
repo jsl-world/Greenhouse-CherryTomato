@@ -45,6 +45,9 @@ cd D:\Lecture\Project\毕设\Greenhouse-CherryTomato\backend
 # 运行测试
 ..\.venv\Scripts\python.exe -m pytest -q
 
+# 参数标定演示（合成数据 + 噪声）
+..\.venv\Scripts\python.exe scripts\calibrate_demo.py
+
 # 查看 Neo4j 服务状态（需要已安装 Windows 服务；当前未安装）
 # & 'D:\Neo4j\neo4j-community-5.25.1\bin\neo4j.bat' status
 ```

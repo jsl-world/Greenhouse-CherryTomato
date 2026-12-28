@@ -1,4 +1,4 @@
-"""Minimal water/fertilizer decision service using NSGA-II."""
+"""Water/fertilizer decision service using NSGA-II and a threshold baseline."""
 
 from typing import Any
 
@@ -8,24 +8,33 @@ from pymoo.core.problem import Problem
 from pymoo.optimize import minimize
 
 from app.contracts.decision import (
+    ComparisonResponse,
     DecisionRequest,
     DecisionResponse,
     DailyPlan,
     ParetoPoint,
+    PlanMetrics,
 )
-from app.modules.decision.et0 import fao56_et0
+from app.modules.decision.baseline import ThresholdBaselineService
+from app.modules.decision.simulator import (
+    ModelParameters,
+    SimulationResult,
+    simulate_plan,
+)
 
 ASSUMPTIONS = [
     "Penman-Monteith uses 0.77 * solar radiation as a simple net-radiation approximation when net radiation is not provided.",
     "Soil water is a single root-zone bucket; excess water is clipped at 0.55 m3/m3 and deficit at 0.05 m3/m3.",
     "EC is a single root-zone concentration state mixed by irrigation and concentrated by ET.",
     "NSGA-II is run on a small horizon (default 3 days) as a feasibility prototype, not a calibrated production model.",
+    "The baseline is a threshold rule: irrigate to target max when soil moisture is below target min; fertilize when EC is below target min.",
 ]
 
 
 class WaterFertilizerProblem(Problem):
     def __init__(self, request: DecisionRequest) -> None:
         self.request = request
+        self.params = ModelParameters(root_depth_m=request.constraints.root_depth_m)
         n_var = request.days * 2
         xl = np.array([0.0] * request.days + [0.0] * request.days, dtype=float)
         xu = np.array(
@@ -35,85 +44,16 @@ class WaterFertilizerProblem(Problem):
         )
         super().__init__(n_var=n_var, n_obj=2, n_ieq_constr=0, xl=xl, xu=xu)
 
-    def simulate(self, x: np.ndarray) -> tuple[float, float, list[dict[str, Any]]]:
-        req = self.request
-        theta = req.root_zone.soil_moisture_m3_m3
-        ec = req.root_zone.ec_ds_m
-        kc_eff = req.canopy.kc * min(1.0, req.canopy.lai / req.constraints.lai_ref)
-        deviation = 0.0
-        cost = 0.0
-        plans: list[dict[str, Any]] = []
-
-        for day in range(req.days):
-            env = req.environment[day]
-            irrigation = float(x[day])
-            fertilizer_ec = float(x[req.days + day])
-
-            et0 = fao56_et0(
-                air_temperature_c=env.air_temperature_c,
-                relative_humidity_pct=env.relative_humidity_pct,
-                solar_radiation_mj_m2_d=env.solar_radiation_mj_m2_d,
-                wind_speed_m_s=env.wind_speed_m_s,
-                net_radiation_mj_m2_d=env.net_radiation_mj_m2_d,
-            )
-            etc = max(0.0, kc_eff * et0)
-
-            water_mm = max(1.0, theta * 1000.0 * req.constraints.root_depth_m)
-            after_irrigation = water_mm + irrigation
-            ec_mixed = (
-                (ec * water_mm + fertilizer_ec * irrigation) / after_irrigation
-                if after_irrigation > 0
-                else ec
-            )
-            after_et = after_irrigation - etc
-            ec = ec_mixed * after_irrigation / after_et if after_et > 1.0 else ec_mixed
-
-            theta = theta + (irrigation - etc) / 1000.0 / req.constraints.root_depth_m
-            theta = min(max(theta, 0.05), 0.55)
-            ec = min(max(ec, 0.05), 20.0)
-
-            if theta < req.target.soil_moisture_min:
-                deviation += (
-                    (req.target.soil_moisture_min - theta)
-                    / max(0.01, req.target.soil_moisture_min)
-                ) ** 2
-            elif theta > req.target.soil_moisture_max:
-                deviation += (
-                    (theta - req.target.soil_moisture_max)
-                    / max(0.01, req.target.soil_moisture_max)
-                ) ** 2
-            if ec < req.target.ec_min:
-                deviation += (
-                    (req.target.ec_min - ec) / max(0.1, req.target.ec_min)
-                ) ** 2
-            elif ec > req.target.ec_max:
-                deviation += (
-                    (ec - req.target.ec_max) / max(0.1, req.target.ec_max)
-                ) ** 2
-
-            cost += (
-                req.cost.water_price_per_mm * irrigation
-                + req.cost.fertilizer_price_per_ec_mm * fertilizer_ec * irrigation
-            )
-            plans.append(
-                {
-                    "day_index": day + 1,
-                    "irrigation_mm": irrigation,
-                    "fertilizer_ec": fertilizer_ec,
-                    "et0_mm": et0,
-                    "etc_mm": etc,
-                    "predicted_soil_moisture": theta,
-                    "predicted_ec": ec,
-                }
-            )
-
-        return deviation, cost, plans
-
     def _evaluate(self, X: np.ndarray, out: dict[str, Any], *args: Any, **kwargs: Any) -> None:
         objectives = np.zeros((len(X), 2), dtype=float)
         for index, x in enumerate(X):
-            deviation, cost, _ = self.simulate(x)
-            objectives[index] = [deviation, cost]
+            result = simulate_plan(
+                self.request,
+                x[: self.request.days],
+                x[self.request.days :],
+                self.params,
+            )
+            objectives[index] = [result.deviation, result.cost]
         out["F"] = objectives
 
 
@@ -133,9 +73,7 @@ def _pareto_mask(objectives: np.ndarray) -> np.ndarray:
     return mask
 
 
-def _select_plan(
-    front: np.ndarray, weights: tuple[float, float]
-) -> int:
+def _select_weighted(front: np.ndarray, weights: tuple[float, float]) -> int:
     minimum = front.min(axis=0)
     maximum = front.max(axis=0)
     span = maximum - minimum
@@ -149,12 +87,46 @@ def _select_plan(
     return int(np.argmin(score))
 
 
+def _metrics(result: SimulationResult) -> PlanMetrics:
+    return PlanMetrics(
+        deviation=result.deviation,
+        cost=result.cost,
+        total_irrigation_mm=result.total_irrigation_mm,
+        total_fertilizer_ec=result.total_fertilizer_ec,
+        target_violation_days=result.target_violation_days,
+        mean_soil_moisture=result.mean_soil_moisture,
+        mean_ec=result.mean_ec,
+    )
+
+
+def _daily_plans(result: SimulationResult) -> list[DailyPlan]:
+    return [
+        DailyPlan(
+            day_index=step.day_index,
+            irrigation_mm=step.irrigation_mm,
+            fertilizer_ec=step.fertilizer_ec,
+            et0_mm=step.et0_mm,
+            etc_mm=step.etc_mm,
+            predicted_soil_moisture=step.soil_moisture,
+            predicted_ec=step.ec,
+        )
+        for step in result.steps
+    ]
+
+
+def _reduction_pct(baseline: float, optimized: float) -> float | None:
+    if abs(baseline) < 1e-12:
+        return None
+    return (baseline - optimized) / baseline * 100.0
+
+
 class DecisionService:
-    def plan(self, request: DecisionRequest) -> DecisionResponse:
+    def _solve(
+        self, request: DecisionRequest
+    ) -> tuple[WaterFertilizerProblem, np.ndarray, np.ndarray]:
         problem = WaterFertilizerProblem(request)
         algorithm = NSGA2(pop_size=24, eliminate_duplicates=True)
         result = minimize(problem, algorithm, ("n_gen", 25), seed=42, verbose=False)
-
         if result.F is None or result.X is None or len(result.F) == 0:
             raise RuntimeError("NSGA-II did not produce a feasible population")
 
@@ -165,15 +137,25 @@ class DecisionService:
         variables = variables[finite]
         if len(objectives) == 0:
             raise RuntimeError("NSGA-II produced no finite solutions")
-
         front = _pareto_mask(objectives)
-        front_objectives = objectives[front]
-        front_variables = variables[front]
-        selected_index = _select_plan(front_objectives, request.selection_weights)
-        selected_deviation, selected_cost, selected_plan = problem.simulate(
-            front_variables[selected_index]
-        )
+        return problem, objectives[front], variables[front]
 
+    def _build_response(
+        self,
+        request: DecisionRequest,
+        problem: WaterFertilizerProblem,
+        front_objectives: np.ndarray,
+        front_variables: np.ndarray,
+        selected_index: int,
+        strategy_text: str,
+    ) -> DecisionResponse:
+        selected_variables = front_variables[selected_index]
+        simulation = simulate_plan(
+            request,
+            selected_variables[: request.days],
+            selected_variables[request.days :],
+            problem.params,
+        )
         pareto_points = [
             ParetoPoint(
                 deviation=float(point[0]),
@@ -182,21 +164,92 @@ class DecisionService:
             )
             for index, point in enumerate(front_objectives)
         ]
-        selected_plan_models = [DailyPlan(**plan) for plan in selected_plan]
-
         return DecisionResponse(
             zone_id=request.zone_id,
             horizon_days=request.days,
-            selected_plan=selected_plan_models,
+            selected_plan=_daily_plans(simulation),
             pareto_front=pareto_points,
             selected_objectives={
-                "deviation": float(selected_deviation),
-                "cost": float(selected_cost),
+                "deviation": simulation.deviation,
+                "cost": simulation.cost,
             },
-            explanation=(
-                "NSGA-II minimizes target-range deviation and water/fertilizer "
-                "cost; the selected point is the normalized weighted-sum solution "
+            metrics=_metrics(simulation),
+            explanation=f"NSGA-II minimizes target-range deviation and water/fertilizer cost. {strategy_text}",
+            assumptions=ASSUMPTIONS,
+        )
+
+    def plan(self, request: DecisionRequest) -> DecisionResponse:
+        problem, front_objectives, front_variables = self._solve(request)
+        selected_index = _select_weighted(front_objectives, request.selection_weights)
+        return self._build_response(
+            request=request,
+            problem=problem,
+            front_objectives=front_objectives,
+            front_variables=front_variables,
+            selected_index=selected_index,
+            strategy_text=(
+                "The selected point is the normalized weighted-sum solution "
                 f"with weights {request.selection_weights}."
             ),
-            assumptions=ASSUMPTIONS,
+        )
+
+    def compare(self, request: DecisionRequest) -> ComparisonResponse:
+        problem, front_objectives, front_variables = self._solve(request)
+        baseline = ThresholdBaselineService().plan(request)
+        baseline_metrics = _metrics(baseline)
+
+        candidates = [
+            index
+            for index, point in enumerate(front_objectives)
+            if point[0] <= baseline_metrics.deviation + 1e-12
+        ]
+        if candidates:
+            selected_index = min(
+                candidates,
+                key=lambda index: (front_objectives[index][1], front_objectives[index][0]),
+            )
+            selection_strategy = "baseline_constrained"
+            strategy_text = (
+                "For the comparison, the selected point is the minimum-cost Pareto "
+                "point whose deviation is no worse than the threshold baseline "
+                "(constraint screening)."
+            )
+        else:
+            selected_index = _select_weighted(front_objectives, request.selection_weights)
+            selection_strategy = "weighted_fallback"
+            strategy_text = (
+                "No Pareto point met the baseline deviation; the normalized weighted "
+                f"selection with weights {request.selection_weights} was used as fallback."
+            )
+
+        optimized = self._build_response(
+            request=request,
+            problem=problem,
+            front_objectives=front_objectives,
+            front_variables=front_variables,
+            selected_index=selected_index,
+            strategy_text=strategy_text,
+        )
+        optimized_metrics = optimized.metrics
+        improvement = {
+            "deviation_reduction_pct": _reduction_pct(
+                baseline_metrics.deviation, optimized_metrics.deviation
+            ),
+            "cost_reduction_pct": _reduction_pct(
+                baseline_metrics.cost, optimized_metrics.cost
+            ),
+            "irrigation_reduction_pct": _reduction_pct(
+                baseline_metrics.total_irrigation_mm,
+                optimized_metrics.total_irrigation_mm,
+            ),
+        }
+        return ComparisonResponse(
+            zone_id=request.zone_id,
+            baseline_name=ThresholdBaselineService.baseline_name,
+            selection_strategy=selection_strategy,
+            optimized=optimized,
+            baseline_plan=_daily_plans(baseline),
+            baseline_metrics=baseline_metrics,
+            optimized_metrics=optimized_metrics,
+            improvement=improvement,
         )

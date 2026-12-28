@@ -6,11 +6,14 @@
 
 - 后端骨架与统一 JSON 契约
 - 功能一：基于 FAO-56 Penman-Monteith 与 NSGA-II 的水肥决策最小实现
+- 功能一：阈值灌溉基线对比（`/decision/compare`）与合成数据参数标定（`/decision/calibrate`）
 - Neo4j 5.25.1 本地安装与接入（单棚 4 分区演示图）
 - 功能二（表型观测）与功能三（农事/采收调度）的接口契约和模块骨架，算法待实现
-- 后端测试：5 passed
+- 后端测试：7 passed
 
 功能二、功能三的完整算法和前端（Vue 3）在后续阶段实现。
+
+参数标定演示：`backend/scripts/calibrate_demo.py`，用已知参数生成带噪声的合成观测，再拟合 Kc 缩放与根深。
 
 ## 技术栈
 
@@ -93,6 +96,8 @@ cd backend
 - `GET /api/v1/health`：服务与 Neo4j 连接状态
 - `GET /api/v1/zones`：从 Neo4j 读取分区列表
 - `POST /api/v1/decision/plan`：功能一水肥决策（当前最小实现）
+- `POST /api/v1/decision/compare`：NSGA-II 与阈值灌溉基线对比
+- `POST /api/v1/decision/calibrate`：用观测序列标定 Kc 缩放与根深参数
 
 接口细节见 [docs/api.md](docs/api.md)。
 

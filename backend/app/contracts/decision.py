@@ -86,11 +86,33 @@ class ParetoPoint(BaseModel):
     selected: bool = False
 
 
+class PlanMetrics(BaseModel):
+    deviation: float
+    cost: float
+    total_irrigation_mm: float
+    total_fertilizer_ec: float
+    target_violation_days: int
+    mean_soil_moisture: float
+    mean_ec: float
+
+
 class DecisionResponse(BaseModel):
     zone_id: str
     horizon_days: int
     selected_plan: list[DailyPlan]
     pareto_front: list[ParetoPoint]
     selected_objectives: dict[str, float]
+    metrics: PlanMetrics
     explanation: str
     assumptions: list[str]
+
+
+class ComparisonResponse(BaseModel):
+    zone_id: str
+    baseline_name: str
+    selection_strategy: str
+    optimized: DecisionResponse
+    baseline_plan: list[DailyPlan]
+    baseline_metrics: PlanMetrics
+    optimized_metrics: PlanMetrics
+    improvement: dict[str, float | None]
